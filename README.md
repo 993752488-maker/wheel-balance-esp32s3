@@ -10,6 +10,11 @@ ESP32-S3 单平面动平衡原型，面向自行车、电动车和摩托车的�
 
 ## 配重界面与装车试测
 
+### 试测视频
+
+- [校正前后水瓶振动对比](https://github.com/993752488-maker/wheel-balance-esp32s3/releases/download/v0.6.15/wheel-balance-before-after.mp4) · 16 秒
+- [电动车装车试测与光电探头](https://github.com/993752488-maker/wheel-balance-esp32s3/releases/download/v0.6.15/wheel-balance-e-bike-demo.mp4) · 1 分 08 秒
+
 <img width="350" alt="手机配重位置图，合成演示，约 4.0 g、相对白标顺时针 120°" src="docs/images/placement-demo.png" />
 
 *配重位置界面。图中克数和角度为合成演示数据。*
