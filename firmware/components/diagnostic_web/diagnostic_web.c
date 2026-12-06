@@ -40,11 +40,8 @@
 #define MAX_SAMPLE_AGE_US INT64_C(500000)
 #define AP_SSID CONFIG_DIAGNOSTIC_WEB_AP_SSID
 #define AP_PASSWORD CONFIG_DIAGNOSTIC_WEB_AP_PASSWORD
-
-_Static_assert(sizeof(AP_SSID) >= 2 && sizeof(AP_SSID) <= 33,
-               "Wi-Fi SSID must contain 1 to 32 bytes");
-_Static_assert(sizeof(AP_PASSWORD) >= 9 && sizeof(AP_PASSWORD) <= 64,
-               "Wi-Fi WPA2 password must contain 8 to 63 bytes");
+_Static_assert(sizeof(AP_SSID) >= 2 && sizeof(AP_SSID) <= 33, "AP SSID length");
+_Static_assert(sizeof(AP_PASSWORD) >= 9 && sizeof(AP_PASSWORD) <= 64, "AP password length");
 #define AP_IP "192.168.4.1"
 
 /* Raw storage keeps the fixed ring small. Convert to SI after snapshotting.
@@ -92,6 +89,7 @@ static char s_boot_id[17];
 static char s_firmware_json[512];
 static httpd_handle_t s_server;
 static esp_netif_t *s_ap;
+static esp_event_handler_instance_t s_ap_event_handler;
 static TaskHandle_t s_telemetry_task;
 static bool s_wifi_initialized, s_wifi_started, s_created_event_loop;
 static bool s_started;
@@ -104,7 +102,33 @@ static struct {
     uint64_t last_us,max_us,last_gap_us,max_gap_us,last_display_id;
     int64_t previous_begin_us;
     uint32_t last_bytes,last_points;
+    bool ap_event_tracking;
+    uint32_t ap_joins, ap_leaves;
+    int64_t ap_last_leave_us;
+    uint16_t ap_last_leave_reason;
 } s_link;
+
+static void ap_link_event(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    (void)arg;
+    (void)base;
+    if (id != WIFI_EVENT_AP_STACONNECTED && id != WIFI_EVENT_AP_STADISCONNECTED) return;
+
+    if (id == WIFI_EVENT_AP_STACONNECTED) {
+        portENTER_CRITICAL(&s_link_lock);
+        ++s_link.ap_joins;
+        portEXIT_CRITICAL(&s_link_lock);
+        return;
+    }
+
+    const wifi_event_ap_stadisconnected_t *leave = data;
+    const int64_t leave_us = esp_timer_get_time();
+    portENTER_CRITICAL(&s_link_lock);
+    ++s_link.ap_leaves;
+    s_link.ap_last_leave_us = leave_us;
+    s_link.ap_last_leave_reason = leave ? leave->reason : 0;
+    portEXIT_CRITICAL(&s_link_lock);
+}
 
 extern const unsigned char index_html_start[] asm("_binary_index_html_start");
 extern const unsigned char index_html_end[] asm("_binary_index_html_end");
@@ -459,8 +483,10 @@ esp_err_t diagnostic_web_link_status_to_serial(void)
 {
     typeof(s_link) status;
     portENTER_CRITICAL(&s_link_lock);status=s_link;portEXIT_CRITICAL(&s_link_lock);
-    serial_console_printf("WEB_LINK_STATUS requests=%" PRIu32 " errors=%" PRIu32 " last_us=%" PRIu64 " max_us=%" PRIu64 " last_gap_us=%" PRIu64 " max_gap_us=%" PRIu64 " last_bytes=%" PRIu32 " last_points=%" PRIu32 " last_display_id=%" PRIu64 " payload_mode=single_content_length\n",
-        status.requests,status.errors,status.last_us,status.max_us,status.last_gap_us,status.max_gap_us,status.last_bytes,status.last_points,status.last_display_id);
+    serial_console_printf("WEB_LINK_STATUS requests=%" PRIu32 " errors=%" PRIu32 " last_us=%" PRIu64 " max_us=%" PRIu64 " last_gap_us=%" PRIu64 " max_gap_us=%" PRIu64 " last_bytes=%" PRIu32 " last_points=%" PRIu32 " last_display_id=%" PRIu64 " payload_mode=single_content_length"
+        " ap_event_tracking=%u ap_joins=%" PRIu32 " ap_leaves=%" PRIu32 " ap_last_leave_us=%" PRId64 " ap_last_leave_reason=%u\n",
+        status.requests,status.errors,status.last_us,status.max_us,status.last_gap_us,status.max_gap_us,status.last_bytes,status.last_points,status.last_display_id,
+        (unsigned)status.ap_event_tracking,status.ap_joins,status.ap_leaves,status.ap_last_leave_us,(unsigned)status.ap_last_leave_reason);
     return ESP_OK;
 }
 
@@ -494,6 +520,13 @@ static void cleanup_start_failure(void)
     if (s_telemetry_task) {
         vTaskDelete(s_telemetry_task);
         s_telemetry_task = NULL;
+    }
+    if (s_ap_event_handler) {
+        (void)esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, s_ap_event_handler);
+        s_ap_event_handler = NULL;
+        portENTER_CRITICAL(&s_link_lock);
+        s_link.ap_event_tracking = false;
+        portEXIT_CRITICAL(&s_link_lock);
     }
     if (s_wifi_started) (void)esp_wifi_stop();
     s_wifi_started = false;
@@ -574,6 +607,15 @@ esp_err_t diagnostic_web_start(void)
     if (err != ESP_OK) goto fail;
     err = esp_wifi_set_config(WIFI_IF_AP, &wifi);
     if (err != ESP_OK) goto fail;
+    const esp_err_t ap_event_err = esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
+        ap_link_event, NULL, &s_ap_event_handler);
+    if (ap_event_err == ESP_OK) {
+        portENTER_CRITICAL(&s_link_lock);
+        s_link.ap_event_tracking = true;
+        portEXIT_CRITICAL(&s_link_lock);
+    } else {
+        ESP_LOGW("web", "AP link event tracking unavailable: %s", esp_err_to_name(ap_event_err));
+    }
     err = esp_wifi_start();
     if (err != ESP_OK) goto fail;
     s_wifi_started = true;

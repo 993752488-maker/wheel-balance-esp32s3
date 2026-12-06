@@ -3,7 +3,7 @@
   'use strict';
   const $=id=>document.getElementById(id);
   const deviceLink=window.WheelDeviceLink;
-  const reconnectHint='会话暂未更新，正在自动重连；操作不会自动重复提交。';
+  const waitingHint='会话暂未更新，页面会自动继续查询。';
   let pollTimer=null,pollPromise=null,refreshRequested=false,pollFailures=0;
   const ui={data:null,viewId:null,busy:false,pendingRevision:null,pendingNew:null,pendingUntil:0,online:false,dirty:false,initialized:false,lastSuccess:0,pollSequence:0,acceptedSequence:0,confirmationContext:null,customCorrectionRadius:false,showPlacement:false};
   const busyStates=['ARMED','RECORDING','PROCESSING'];
@@ -13,6 +13,7 @@
   reasons.ESTIMATE_CONFLICT='克数待确认。停稳后取下试重，导出报告。';
   reasons.CAPTURE_LIMIT='达到两分钟上限，原始记录已保存。';
   function session(){return ui.data&&ui.data.session;}
+  function sessionIsFresh(){return ui.online&&performance.now()-ui.lastSuccess<4000;}
   function goodSession(s){return !!(s&&Number.isInteger(s.id)&&s.id>0&&Number.isInteger(s.revision)&&s.revision>0&&s.config&&Array.isArray(s.stages)&&s.stages.length===3&&s.result&&s.comparison&&['device','synthetic'].includes(s.source)&&typeof s.historical==='boolean');}
   function geometry(angle,direction){if(!Number.isFinite(angle)||!['cw','ccw'].includes(direction))return null;const a=((angle%360)+360)%360,sign=direction==='cw'?1:-1,t=a*sign*Math.PI/180;return {rotation:a*sign,x:120+88*Math.sin(t),y:120-88*Math.cos(t)};}
   function text(id,value){
@@ -104,8 +105,8 @@
     return (q.joint_used?'已联合 '+q.joint_bands+' 个速度段计算。':'当前采用单一可比速度段。')+(q.state==='OBSERVATIONS_CLOSE'?'分段观察接近，仍需实物复测。':'支持数据有限，结果待复测。');
   }
   function render(){
-    const s=session(),connected=ui.online&&performance.now()-ui.lastSuccess<4000;
-    if(!goodSession(s)){text('pHeading',connected?'产品会话暂不可用':'等待连接设备');text('pHint','连接WheelBalance-S3后，这里会显示测量步骤。');$('pPrimary').disabled=true;if(window.WheelSpeed)window.WheelSpeed.render(null);return;}
+    const s=session(),fresh=sessionIsFresh(),reachable=deviceLink.isReachable(ui.data?.boot_id);
+    if(!goodSession(s)){text('pHeading',reachable?'正在读取测量状态':'等待连接设备');text('pHint',reachable?'':'连接WheelBalance-S3后，这里会显示测量步骤。');$('pPrimary').disabled=true;if(window.WheelSpeed)window.WheelSpeed.render(null);return;}
     if(!ui.initialized&&ui.pendingRevision===null)setForm(s.config);
     const failedRetest=s.stage===2&&s.state==='NO_RESULT';
     $('productApp').dataset.view=!ui.dirty&&s.comparison.available?'comparison':s.result.calculation_valid&&!failedRetest?'placement':'measurement';
@@ -168,9 +169,14 @@
     if(s.state==='TIMEOUT'){heading=timed?'等待匀速已超时':'等待转动已超时';hint=targetRpm&&s.stage>0?'原轮已保留。保持约 '+targetRpm+' RPM 后可继续本段。':'准备好后可继续本段。';}
     if(synthetic&&!running&&!['NO_RESULT','CANCELLED','TIMEOUT'].includes(s.state))hint='';
     if(history){heading='已保存的历史记录';hint='';}
-    if(connected&&ui.data.export_busy===true&&!running)hint='正在导出记录。';
-    if(!connected){heading='网页正在重连';hint='保持热点连接，等待更新。';}
-    if(connected&&draft){heading=ui.pendingNew?'正在应用设置':'设置待应用';hint=ui.pendingNew?'等待设备确认测量方式。':'应用后开始新的原轮测量。';}
+    if(fresh&&ui.data.export_busy===true&&!running)hint='正在导出记录。';
+    if(!fresh){
+      if(reachable){
+        heading=s.state==='PROCESSING'?'正在处理本段记录':'正在更新测量状态';
+        hint=s.state==='PROCESSING'?'等待分析结果，页面会自动更新。':'设备已连接，等待会话更新。';
+      }else{heading='网页正在重连';hint='保持热点连接，等待更新。';}
+    }
+    if(fresh&&draft){heading=ui.pendingNew?'正在应用设置':'设置待应用';hint=ui.pendingNew?'等待设备确认测量方式。':'应用后开始新的原轮测量。';}
     text('pHeading',heading);text('pHint',hint);
     const flow=s.capture_flow,flowOkay=flow?.available===true&&flow.session_id===s.id&&flow.snapshot_revision===s.revision&&flow.boot_id===s.boot_id&&flow.source===s.source;
     const active=flowOkay?flow.stages?.[s.stage]:null;
@@ -189,11 +195,11 @@
     text('pRecordLabel',history?'会话 '+s.id:synthetic?'合成演示 · 非实测':s.storage_ok?'':'摘要尚未保存');
     const labels={original:'开始原轮测量',trial:guide(s)?.retry_available?'继续试重测量':'开始试重测量',retest:s.stage===2?'再次复测':'开始校正后复测',demo_trial:'演示试重测量',demo_retest:s.comparison.available?'再次演示复测':'演示校正后复测',new:'新建测量',export:'导出报告，结束本次',finish:'结束本段并分析'};
     text('pPrimary',ui.data.export_busy===true?'正在导出记录…':running?(s.state==='ARMED'?(timed?'等待匀速…':'等待转动中…'):s.state==='RECORDING'?(timed?'定时采集中…':coast?'等待车轮转完…':'采集中…'):'正在处理…'):ui.pendingNew?'正在应用设置…':draft?'应用设置并新建测量':labels[action]);
-    $('pPrimary').disabled=((action!=='export'||ui.dirty)&&!connected)||locked||running||(action==='trial'&&!ui.dirty&&!$('pTrialInstalled').checked)||(action==='retest'&&!ui.dirty&&(!$('pTrialRemoved').checked||(retests?.entries?.length&&!$('pRetestCondition').value)))||(!synthetic&&!history&&!ui.data.device_online&&!ui.dirty&&action!=='export');
-    $('pCancel').hidden=!running||s.state==='PROCESSING';$('pCancel').disabled=!connected||locked;
-    $('pFinish').hidden=s.state!=='RECORDING';$('pFinish').disabled=!connected||locked;
-    $('pNew').disabled=!connected||locked||running;$('pDemo').disabled=!connected||locked||running;
-    $('pSaveConfig').disabled=!connected||locked||running;
+    $('pPrimary').disabled=((action!=='export'||ui.dirty)&&!fresh)||locked||running||(action==='trial'&&!ui.dirty&&!$('pTrialInstalled').checked)||(action==='retest'&&!ui.dirty&&(!$('pTrialRemoved').checked||(retests?.entries?.length&&!$('pRetestCondition').value)))||(!synthetic&&!history&&!ui.data.device_online&&!ui.dirty&&action!=='export');
+    $('pCancel').hidden=!running||s.state==='PROCESSING';$('pCancel').disabled=!fresh||locked;
+    $('pFinish').hidden=s.state!=='RECORDING';$('pFinish').disabled=!fresh||locked;
+    $('pNew').disabled=!fresh||locked||running;$('pDemo').disabled=!fresh||locked||running;
+    $('pSaveConfig').disabled=!fresh||locked||running;
     $('pExport').disabled=!goodSession(s)||locked;
     $('pExportTrial').hidden=!conflict||!trialTask;
     $('pExportTrial').disabled=$('pExport').disabled;
@@ -240,10 +246,10 @@
     text('pSummary',s.stages.map((v,i)=>['原轮','试重','复测'][i]+' #'+(v.capture_id||'—')+'：'+(v.captured?v.usable_turns+'个可用整圈，'+Math.round(v.min_rpm)+'–'+Math.round(v.max_rpm)+' RPM':v.capture_id?'已记录，'+(reasons[v.reason]||'无可用估计'):'未记录')).join('\n')+(r.matched_turns?'\n参考比较速度段 '+r.matched_turns+' 对整圈，'+r.lower_rpm+'–'+r.upper_rpm+' RPM。':'')+'\n通道：'+(guide(s)?.axis_selection?.mode==='auto'?'自动'+(guide(s).axis_selection.resolved?'选定'+['X','Y','Z'][s.config.axis]+'轴':'，试重后按响应确认'):['X','Y','Z'][s.config.axis]+'轴（手动）')+'\n会话 '+s.id+' · 固件 '+s.firmware);
     if(variable&&r.calculation_valid)$('pSummary').textContent+='\n原工程估计：约 '+r.mass_g.toFixed(1)+'g／'+Math.round(r.angle_deg)+'°，当前不作继续贴块指引。';
     renderRetests(s);
-    if(window.WheelSpeed)window.WheelSpeed.render(s,{dirty:ui.dirty,uptime:ui.data.uptime_us||0,uiFixture:ui.data.ui_fixture===true,connected});
+    if(window.WheelSpeed)window.WheelSpeed.render(s,{dirty:ui.dirty,uptime:ui.data.uptime_us||0,uiFixture:ui.data.ui_fixture===true,connected:fresh});
     const box=$('pHistory');box.replaceChildren();for(const h of ui.data.history||[]){const button=document.createElement('button');button.type='button';button.textContent=(h.vehicle||'测量')+' · '+(h.source==='synthetic'?'合成':'实测')+' · '+h.id;button.addEventListener('click',()=>{ui.viewId=h.id;ui.initialized=false;poll(true);});box.appendChild(button);}
   }
-  async function request(action,extra={}){const s=session();if(!goodSession(s)||ui.busy||ui.pendingRevision!==null||ui.data.export_busy===true)return;
+  async function request(action,extra={}){const s=session();if(!goodSession(s)||!sessionIsFresh()||ui.busy||ui.pendingRevision!==null||ui.data.export_busy===true)return;
     const current=ui.data;ui.busy=true;text('pMessage','');render();
     const body={...extra,action,boot_id:current.boot_id,id:current.current_id,revision:s.revision};
     try{
@@ -261,7 +267,11 @@
         if(![config.trial_mass_g,config.trial_radius_mm,config.correction_radius_mm].every(v=>Number.isFinite(v)&&v>0)||!Number.isFinite(config.trial_angle_deg)||config.trial_angle_deg<0||config.trial_angle_deg>=360)throw Error('请填写有效的质量、半径和0–359°试重角度。');body.config=s.source==='synthetic'&&!ui.dirty&&ui.data.real_config?{...ui.data.real_config,trial_mass_g:config.trial_mass_g}:config;
         body.trial_guide={mode:'guided',piece_mass_g:piece};
         if(extra.beginner_defaults){body.axis_mode='auto';body.config.trial_angle_deg=0;body.config.correction_radius_mm=body.config.trial_radius_mm;delete body.beginner_defaults;}}
-      if(ui.viewId){ui.viewId=null;ui.initialized=false;await poll(true);body.id=ui.data.current_id;body.revision=session().revision;body.boot_id=ui.data.boot_id;}
+      if(ui.viewId){
+        ui.viewId=null;ui.initialized=false;await poll(true);
+        if(!sessionIsFresh()||session().historical)throw Error('正在读取当前会话，请稍后重试。');
+        body.id=ui.data.current_id;body.revision=session().revision;body.boot_id=ui.data.boot_id;
+      }
       const reply=await deviceLink.json('/api/session',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),timeoutMs:5000,priority:true});
       if(!reply.request_queued)throw Error('设备暂未接受操作，请稍后重试。');ui.pendingRevision=body.revision;ui.pendingUntil=performance.now()+6000;
       if(action==='new')ui.pendingNew={priorId:body.id,settings:body.capture_settings};
@@ -288,8 +298,9 @@
         text('pMessage',pending?'设备尚未确认设置，请重新应用。':'操作尚未执行，请重试。');
       }
       ui.data=data;ui.online=true;ui.lastSuccess=performance.now();pollFailures=0;
-      if($('pMessage').textContent===reconnectHint)text('pMessage','');
-    }catch(e){pollFailures=Math.min(pollFailures+1,4);if(ticket<ui.acceptedSequence||view!==ui.viewId)return;if(force)text('pMessage',reconnectHint);}
+      deviceLink.noteResponse('control',data.boot_id);
+      if($('pMessage').textContent===waitingHint)text('pMessage','');
+    }catch(e){pollFailures=Math.min(pollFailures+1,4);if(ticket<ui.acceptedSequence||view!==ui.viewId)return;if(force)text('pMessage',waitingHint);}
     render();
   }
   function poll(force=false){

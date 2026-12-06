@@ -174,6 +174,7 @@
   // CSV retains its separately bounded exporter connection.
   const deviceLink=window.WheelDeviceLink=(()=>{
     const lanes={live:{queue:[],active:false},control:{queue:[],active:false}};
+    const reachabilityMs=4000;
     async function next(feed){
       if(feed.active||!feed.queue.length)return;
       feed.active=true;const job=feed.queue.shift(),controller=new AbortController();
@@ -193,7 +194,17 @@
         if(priority)feed.queue.unshift(job);else feed.queue.push(job);next(feed);
       });
     }
-    return {json};
+    // A validated reply proves that the device is reachable, independently
+    // of the age of the waveform or the revision used for actions.
+    function noteResponse(lane,bootId){
+      lanes[lane].lastReply={bootId,at:performance.now()};
+    }
+    function isReachable(bootId){
+      const now=performance.now();
+      return Object.values(lanes).some(({lastReply})=>lastReply&&
+        (!bootId||lastReply.bootId===bootId)&&now-lastReply.at<reachabilityMs);
+    }
+    return {json,noteResponse,isReachable};
   })();
   // END DEVICE JSON TRANSPORT
   const $ = id => document.getElementById(id);
@@ -242,6 +253,7 @@
   function validate(d){return d&&d.schema_version===1&&['live_device','replay','test','offline'].includes(d.source)&&typeof d.boot_id==='string'&&d.boot_id.length>0&&Number.isFinite(d.uptime_us)&&d.uptime_us>=0&&d.imu&&d.optical&&d.faults&&d.waveform&&Array.isArray(d.waveform.points)&&Number.isSafeInteger(d.waveform.last_id)&&d.waveform.last_id>=0&&d.waveform.points.every(pointValid);}
   function ingest(d){
     if(!validate(d))throw new Error('schema');
+    if(d.source!=='offline')deviceLink.noteResponse('live',d.boot_id);
     const bootChanged=state.boot!==null&&state.boot!==d.boot_id;
     if(state.boot!==d.boot_id){state.boot=d.boot_id;state.points=[];state.ids.clear();state.cursor=0;state.lastUptime=null;state.historyGap=false;state.displayGaps=0;if(state.paused){state.frozen=[];state.frozenMeta=null;}if(bootChanged)toast('设备已重启，已保存的历史仍可查看');}
     if(state.lastUptime===null||d.uptime_us>state.lastUptime){state.lastFresh=performance.now();state.lastUptime=d.uptime_us;}
@@ -254,8 +266,10 @@
     renderStatus();scheduleDraw();
   }
   function renderStatus(){
-    const d=state.data,fresh=isFresh(),waiting=!d&&performance.now()-state.started<2000,offline=d&&d.source==='offline',replayDone=d&&d.source==='replay'&&d.replay&&d.replay.finished;
-    $('connectionBadge').className='badge '+(replayDone?'warn':fresh?'good':waiting||offline?'warn':'bad');setText('connectionLabel',offline?'未连接':replayDone?'回放结束':fresh?'已连接':waiting?'连接中':'正在重连');
+    const d=state.data,fresh=isFresh(),offline=d?.source==='offline';
+    const reachable=!offline&&(fresh||deviceLink.isReachable(d?.boot_id));
+    const waiting=!d&&!reachable&&performance.now()-state.started<2000,replayDone=d?.source==='replay'&&d.replay?.finished;
+    $('connectionBadge').className='badge '+(replayDone?'warn':reachable?'good':waiting||offline?'warn':'bad');setText('connectionLabel',offline?'未连接':replayDone?'回放结束':reachable?'已连接':waiting?'连接中':'正在重连');
     const source=d?d.source:null;
     $('sourceBadge').hidden=!source||source==='live_device';
     $('sourceBadge').className='badge '+(source&&source!=='offline'?'warn':'');
@@ -264,7 +278,10 @@
     let banner='',kind='status-banner';
     if(offline)banner='离线预览';
     else if(replayDone)banner='回放结束';
-    else if(!fresh){if(!waiting){banner=d?'等待设备响应':'请连接WheelBalance-S3';kind+=' bad';}}
+    else if(!fresh){
+      if(reachable)banner='实时数据等待更新';
+      else if(!waiting){banner=d?'等待设备响应':'请连接WheelBalance-S3';kind+=' bad';}
+    }
     else if(source!=='live_device'){banner=source==='replay'?'历史波形':'测试数据 · 非实测';kind+=' replay';}
     else if(!d.imu.online){banner='传感器离线，请检查供电与接线。';kind+=' bad';}
     $('statusBanner').hidden=!banner;$('statusBanner').className=kind;setText('bannerText',banner);
@@ -382,6 +399,6 @@
 })();
 </script>
 <script src="/speed.js?v=0.6.9"></script>
-<script src="/product.js?v=0.6.12"></script>
+<script src="/product.js?v=0.6.14"></script>
 </body>
 </html>

@@ -9,8 +9,8 @@
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
+#include "esp_log.h"
 #include "nvs.h"
-#include "nvs_flash.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
@@ -50,6 +50,33 @@ static live_analysis_core_t *clock_core;
 static uint32_t i2c_at_arm,fifo_at_arm;
 static bool save_pending;
 static uint64_t save_retry_us;
+
+#define PRODUCT_ARCHIVE_PARTITION "wb_meta"
+#define PRODUCT_ARCHIVE_NAMESPACE "wb_history"
+#define PRODUCT_ARCHIVE_KEY "snapshot_v1"
+enum { PRODUCT_ARCHIVE_SCHEMA = 1 };
+
+typedef struct {
+    product_snapshot_t snapshot;
+    product_trial_guide_t trial;
+    product_retest_log_t retests;
+    product_speed_t speed;
+    product_window_t window;
+    product_assessment_t assessment;
+} product_archive_record_t;
+
+typedef struct {
+    uint32_t schema, count;
+    product_config_t config;
+    product_capture_config_t capture;
+    double piece_mass_g;
+    product_archive_record_t records[PRODUCT_HISTORY];
+} product_archive_t;
+
+/* Leave room in the 64 KiB partition for the old and new values, legacy
+ * assessments and the NVS garbage-collection page. Raw windows stay in RAM. */
+_Static_assert(sizeof(product_archive_t) <= 20 * 1024, "product archive capacity");
+static product_archive_t *archive;
 static void publish(void)
 {++current.revision;guide.snapshot_revision=current.revision;retests.snapshot_revision=current.revision;product_speed_bind(speed,&current);product_window_bind(windows,&current);product_assessment_bind(assessment,&current);
  portENTER_CRITICAL(&lock);published=current;published_guide=guide;published_retests=retests;*published_speed=*speed;*published_windows=*windows;*published_assessment=*assessment;portEXIT_CRITICAL(&lock);}
@@ -102,6 +129,149 @@ size_t product_session_history_assessment_views(product_snapshot_t *out,product_
     portEXIT_CRITICAL(&lock);
     return n;
 }
+static bool read_exact_blob(nvs_handle_t handle, const char *key, void *out, size_t size)
+{
+    size_t actual = size;
+    return nvs_get_blob(handle, key, out, &actual) == ESP_OK && actual == size;
+}
+
+static bool valid_saved_snapshot(const product_snapshot_t *saved)
+{
+    return saved->schema == 1 && saved->id && product_config_valid(&saved->config) &&
+        memchr(saved->boot_id, 0, sizeof(saved->boot_id)) &&
+        memchr(saved->firmware, 0, sizeof(saved->firmware));
+}
+
+static bool valid_piece_mass(double piece)
+{
+    return isfinite(piece) && piece >= .1 && piece <= PRODUCT_GUIDED_TRIAL_MAX_G;
+}
+
+static void read_legacy_archive(void)
+{
+    nvs_handle_t legacy;
+    if (nvs_open("wb_product", NVS_READONLY, &legacy) != ESP_OK) return;
+
+    nvs_handle_t metadata;
+    const bool have_metadata = nvs_open_from_partition(PRODUCT_ARCHIVE_PARTITION,
+        "assessment", NVS_READONLY, &metadata) == ESP_OK;
+    for (unsigned i = 0; i < PRODUCT_HISTORY; ++i) {
+        product_archive_record_t *record = &archive->records[archive->count];
+        char key[8];
+        memset(record, 0, sizeof(*record));
+        snprintf(key, sizeof(key), "h%u", i);
+        if (!read_exact_blob(legacy, key, &record->snapshot, sizeof(record->snapshot)) ||
+            !valid_saved_snapshot(&record->snapshot)) continue;
+
+        snprintf(key, sizeof(key), "g%u", i);
+        size_t guide_size = sizeof(record->trial);
+        if (nvs_get_blob(legacy, key, &record->trial, &guide_size) != ESP_OK ||
+            !product_trial_restore(&record->trial, &record->snapshot, guide_size))
+            memset(&record->trial, 0, sizeof(record->trial));
+
+        snprintf(key, sizeof(key), "r%u", i);
+        if (!read_exact_blob(legacy, key, &record->retests, sizeof(record->retests)))
+            memset(&record->retests, 0, sizeof(record->retests));
+        snprintf(key, sizeof(key), "s%u", i);
+        if (!read_exact_blob(legacy, key, &record->speed, sizeof(record->speed)))
+            memset(&record->speed, 0, sizeof(record->speed));
+        snprintf(key, sizeof(key), "w%u", i);
+        if (!read_exact_blob(legacy, key, &record->window, sizeof(record->window)))
+            memset(&record->window, 0, sizeof(record->window));
+        snprintf(key, sizeof(key), "q%u", i);
+        if (have_metadata &&
+            !read_exact_blob(metadata, key, &record->assessment, sizeof(record->assessment)))
+            memset(&record->assessment, 0, sizeof(record->assessment));
+        ++archive->count;
+    }
+    if (have_metadata) nvs_close(metadata);
+
+    product_config_t config;
+    double piece;
+    product_capture_config_t capture;
+    if (read_exact_blob(legacy, "config", &config, sizeof(config)) && product_config_valid(&config))
+        archive->config = config;
+    if (read_exact_blob(legacy, "trial_piece_g", &piece, sizeof(piece)) && valid_piece_mass(piece))
+        archive->piece_mass_g = piece;
+    if (read_exact_blob(legacy, "capture_config", &capture, sizeof(capture)) &&
+        product_capture_config_valid(&capture)) archive->capture = capture;
+    nvs_close(legacy);
+}
+
+static void restore_archive(void)
+{
+    nvs_handle_t handle;
+    bool loaded = false;
+    if (nvs_open_from_partition(PRODUCT_ARCHIVE_PARTITION, PRODUCT_ARCHIVE_NAMESPACE,
+                                NVS_READONLY, &handle) == ESP_OK) {
+        loaded = read_exact_blob(handle, PRODUCT_ARCHIVE_KEY, archive, sizeof(*archive)) &&
+            archive->schema == PRODUCT_ARCHIVE_SCHEMA && archive->count <= PRODUCT_HISTORY &&
+            product_config_valid(&archive->config) && valid_piece_mass(archive->piece_mass_g) &&
+            product_capture_config_valid(&archive->capture);
+        nvs_close(handle);
+    }
+    if (!loaded) {
+        memset(archive, 0, sizeof(*archive));
+        archive->schema = PRODUCT_ARCHIVE_SCHEMA;
+        archive->config = current.config;
+        archive->capture = real_capture_config;
+        archive->piece_mass_g = 5;
+        read_legacy_archive();
+    }
+
+    for (unsigned i = 0; i < archive->count; ++i) {
+        const product_archive_record_t *record = &archive->records[i];
+        const product_snapshot_t *saved = &record->snapshot;
+        if (!valid_saved_snapshot(saved)) continue;
+        const size_t n = history_count++;
+        history[n] = *saved;
+        history[n].historical = true;
+        if (product_trial_valid(&record->trial, saved)) history_guides[n] = record->trial;
+        if (product_retest_valid(&record->retests, saved)) history_retests[n] = record->retests;
+        else product_retest_import_latest(&history_retests[n], saved);
+        if (product_speed_valid(&record->speed, saved, true)) history_speeds[n] = record->speed;
+        if (product_window_valid(&record->window, saved, true)) history_windows[n] = record->window;
+        if (product_assessment_valid(&record->assessment, saved)) history_assessments[n] = record->assessment;
+    }
+    current.config = real_config = archive->config;
+    real_capture_config = archive->capture;
+    product_capture_apply_preset(&real_capture_config);
+    real_capture_config.seconds = 0;
+    windows->capture = real_capture_config;
+    (void)product_trial_init(&guide, &current, archive->piece_mass_g, true);
+}
+
+static esp_err_t write_archive(void)
+{
+    archive->count = (uint32_t)history_count;
+    if (!current.simulated) {
+        archive->config = current.config;
+        if (guide.schema >= 4) archive->config.trial_angle_deg = guide.initial_angle_deg;
+        archive->piece_mass_g = guide.piece_mass_g;
+        archive->capture = real_capture_config;
+    }
+    for (unsigned i = 0; i < archive->count; ++i) {
+        product_archive_record_t *record = &archive->records[i];
+        record->snapshot = history[i];
+        record->snapshot.storage_ok = true;
+        record->trial = history_guides[i];
+        record->retests = history_retests[i];
+        record->speed = history_speeds[i];
+        record->window = history_windows[i];
+        record->assessment = history_assessments[i];
+    }
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open_from_partition(PRODUCT_ARCHIVE_PARTITION,
+        PRODUCT_ARCHIVE_NAMESPACE, NVS_READWRITE, &handle);
+    if (err != ESP_OK) return err;
+    /* Publish one NVS value so a restart cannot mix settings and records from
+     * different saves, including when all three history positions shift. */
+    err = nvs_set_blob(handle, PRODUCT_ARCHIVE_KEY, archive, sizeof(*archive));
+    if (err == ESP_OK) err = nvs_commit(handle);
+    nvs_close(handle);
+    return err;
+}
+
 static void store_history(void)
 {
     const bool idle=raw_capture_maintenance_begin()==ESP_OK;
@@ -111,49 +281,24 @@ static void store_history(void)
     const bool ref_paused=idle&&optical_ref_maintenance_begin()==ESP_OK;
     const bool paused=ref_paused&&acquisition_maintenance_begin()==ESP_OK;
     if(idle&&!paused){save_pending=true;save_retry_us=(uint64_t)esp_timer_get_time()+1000000;}
-    nvs_handle_t handle;bool ok=paused&&nvs_open("wb_product",NVS_READWRITE,&handle)==ESP_OK;
-    if(ok){for(size_t i=0;i<history_count;++i){char key[16];snprintf(key,sizeof(key),"h%u",(unsigned)i);
-            if(nvs_set_blob(handle,key,&history[i],sizeof(history[i]))!=ESP_OK)ok=false;
-            snprintf(key,sizeof(key),"g%u",(unsigned)i);
-            if(product_trial_valid(&history_guides[i],&history[i])){
-                if(nvs_set_blob(handle,key,&history_guides[i],sizeof(history_guides[i]))!=ESP_OK)ok=false;
-            }else{esp_err_t erased=nvs_erase_key(handle,key);if(erased!=ESP_OK&&erased!=ESP_ERR_NVS_NOT_FOUND)ok=false;}
-            snprintf(key,sizeof(key),"r%u",(unsigned)i);
-            if(product_retest_valid(&history_retests[i],&history[i])){
-                if(nvs_set_blob(handle,key,&history_retests[i],sizeof(history_retests[i]))!=ESP_OK)ok=false;
-            }else{esp_err_t erased=nvs_erase_key(handle,key);if(erased!=ESP_OK&&erased!=ESP_ERR_NVS_NOT_FOUND)ok=false;}
-            snprintf(key,sizeof(key),"s%u",(unsigned)i);
-            if(product_speed_valid(&history_speeds[i],&history[i],true)){
-                if(nvs_set_blob(handle,key,&history_speeds[i],sizeof(history_speeds[i]))!=ESP_OK)ok=false;
-            }else{esp_err_t erased=nvs_erase_key(handle,key);if(erased!=ESP_OK&&erased!=ESP_ERR_NVS_NOT_FOUND)ok=false;}
-            snprintf(key,sizeof(key),"w%u",(unsigned)i);
-            if(product_window_valid(&history_windows[i],&history[i],true)){
-                if(nvs_set_blob(handle,key,&history_windows[i],sizeof(history_windows[i]))!=ESP_OK)ok=false;
-            }else{esp_err_t erased=nvs_erase_key(handle,key);if(erased!=ESP_OK&&erased!=ESP_ERR_NVS_NOT_FOUND)ok=false;}}
-        if(!current.simulated){
-            product_config_t preferences=current.config;
-            if(guide.schema>=4)preferences.trial_angle_deg=guide.initial_angle_deg;
-            if(nvs_set_blob(handle,"config",&preferences,sizeof(preferences))!=ESP_OK)ok=false;
-            if(nvs_set_blob(handle,"trial_piece_g",&guide.piece_mass_g,sizeof(guide.piece_mass_g))!=ESP_OK)ok=false;
-            if(nvs_set_blob(handle,"capture_config",&real_capture_config,sizeof(real_capture_config))!=ESP_OK)ok=false;
-        }
-        if(nvs_commit(handle)!=ESP_OK)ok=false;
-        nvs_close(handle);}
-    if(paused&&ok){
-        nvs_handle_t metadata;
-        bool saved=nvs_flash_init_partition("wb_meta")==ESP_OK&&nvs_open_from_partition("wb_meta","assessment",NVS_READWRITE,&metadata)==ESP_OK;
-        if(saved){for(size_t i=0;i<history_count;++i){char key[16];snprintf(key,sizeof(key),"q%u",(unsigned)i);
-                if(product_assessment_valid(&history_assessments[i],&history[i])){
-                    if(nvs_set_blob(metadata,key,&history_assessments[i],sizeof(history_assessments[i]))!=ESP_OK)saved=false;
-                }else{esp_err_t erased=nvs_erase_key(metadata,key);if(erased!=ESP_OK&&erased!=ESP_ERR_NVS_NOT_FOUND)saved=false;}}
-            if(nvs_commit(metadata)!=ESP_OK)saved=false;
-            nvs_close(metadata);}
-        if(!saved)ok=false;
+    bool ok = false;
+    if (paused) {
+        const esp_err_t err = write_archive();
+        ok = err == ESP_OK;
+        if (!ok) ESP_LOGW("product", "history save failed: %s", esp_err_to_name(err));
     }
     if(paused&&acquisition_maintenance_end()!=ESP_OK)ok=false;
     if(ref_paused&&optical_ref_maintenance_end()!=ESP_OK)ok=false;
     if(idle)raw_capture_maintenance_end();
-    current.storage_ok=ok;portENTER_CRITICAL(&lock);history[0].storage_ok=ok;portEXIT_CRITICAL(&lock);publish();
+    current.storage_ok = ok;
+    portENTER_CRITICAL(&lock);
+    if (ok) {
+        for (size_t i = 0; i < history_count; ++i) history[i].storage_ok = true;
+    } else if (history_count) {
+        history[0].storage_ok = false;
+    }
+    portEXIT_CRITICAL(&lock);
+    publish();
 }
 static void persist(void)
 {
@@ -523,50 +668,14 @@ esp_err_t product_session_start(const char *boot)
     runs=heap_caps_calloc(3,sizeof(*runs),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
     speed=heap_caps_calloc(2+PRODUCT_HISTORY,sizeof(*speed),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
     windows=heap_caps_calloc(2+PRODUCT_HISTORY,sizeof(*windows),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
-    if(!replay_samples||!selection||!references||!clock_core||!baseline_axes||!trial_axes||!assessment||!previous_retest||!runs||!speed||!windows)return ESP_ERR_NO_MEM;
+    archive=heap_caps_calloc(1,sizeof(*archive),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+    if(!replay_samples||!selection||!references||!clock_core||!baseline_axes||!trial_axes||!assessment||!previous_retest||!runs||!speed||!windows||!archive)return ESP_ERR_NO_MEM;
     published_speed=speed+1;history_speeds=speed+2;published_windows=windows+1;history_windows=windows+2;published_assessment=assessment+1;history_assessments=assessment+2;
     memset(&current,0,sizeof(current));snprintf(current.boot_id,sizeof(current.boot_id),"%s",boot);
     snprintf(current.firmware,sizeof(current.firmware),"%s",esp_app_get_description()->version);
     product_config_t config=product_default_config();fresh(&config,false);
-    (void)product_trial_init(&guide,&current,5,true);publish();
-    nvs_handle_t handle;
-    if(nvs_open("wb_product",NVS_READONLY,&handle)==ESP_OK){
-        for(unsigned i=0;i<PRODUCT_HISTORY;++i){char key[8];snprintf(key,sizeof(key),"h%u",i);product_snapshot_t saved;size_t size=sizeof(saved);
-            if(nvs_get_blob(handle,key,&saved,&size)==ESP_OK&&size==sizeof(saved)&&saved.schema==1&&
-                product_config_valid(&saved.config)&&saved.id&&memchr(saved.boot_id,0,sizeof(saved.boot_id))&&
-                memchr(saved.firmware,0,sizeof(saved.firmware))){saved.historical=true;history[history_count]=saved;
-                snprintf(key,sizeof(key),"g%u",i);product_trial_guide_t saved_guide;size_t guide_size=sizeof(saved_guide);
-                if(nvs_get_blob(handle,key,&saved_guide,&guide_size)==ESP_OK&&product_trial_restore(&saved_guide,&saved,guide_size))
-                    history_guides[history_count]=saved_guide;
-                snprintf(key,sizeof(key),"r%u",i);product_retest_log_t *saved_retests=&history_retests[history_count];
-                size_t retest_size=sizeof(*saved_retests);
-                if(nvs_get_blob(handle,key,saved_retests,&retest_size)!=ESP_OK||retest_size!=sizeof(*saved_retests)||
-                    !product_retest_valid(saved_retests,&saved))product_retest_import_latest(saved_retests,&saved);
-                snprintf(key,sizeof(key),"s%u",i);size_t profile_size=sizeof(history_speeds[history_count]);
-                if(nvs_get_blob(handle,key,&history_speeds[history_count],&profile_size)!=ESP_OK||profile_size!=sizeof(history_speeds[history_count])||
-                    !product_speed_valid(&history_speeds[history_count],&saved,true))memset(&history_speeds[history_count],0,sizeof(history_speeds[history_count]));
-                snprintf(key,sizeof(key),"w%u",i);size_t window_size=sizeof(history_windows[history_count]);
-                if(nvs_get_blob(handle,key,&history_windows[history_count],&window_size)!=ESP_OK||window_size!=sizeof(history_windows[history_count])||
-                    !product_window_valid(&history_windows[history_count],&saved,true))memset(&history_windows[history_count],0,sizeof(history_windows[history_count]));
-                ++history_count;}}
-        double piece=5,saved_piece;size_t piece_size=sizeof(saved_piece);
-        if(nvs_get_blob(handle,"trial_piece_g",&saved_piece,&piece_size)==ESP_OK&&piece_size==sizeof(saved_piece)&&
-           isfinite(saved_piece)&&saved_piece>=.1&&saved_piece<=PRODUCT_GUIDED_TRIAL_MAX_G)piece=saved_piece;
-        product_config_t saved_config;size_t config_size=sizeof(saved_config);
-        if(nvs_get_blob(handle,"config",&saved_config,&config_size)==ESP_OK && config_size==sizeof(saved_config)&&product_config_valid(&saved_config)){
-            current.config=saved_config;real_config=saved_config;
-            (void)product_trial_init(&guide,&current,piece,true);publish();}
-        product_capture_config_t saved_capture;size_t capture_size=sizeof(saved_capture);
-        if(nvs_get_blob(handle,"capture_config",&saved_capture,&capture_size)==ESP_OK&&capture_size==sizeof(saved_capture)&&product_capture_config_valid(&saved_capture)){
-            product_capture_apply_preset(&saved_capture);
-            saved_capture.seconds=0;
-            real_capture_config=saved_capture;windows->capture=saved_capture;publish();}
-        nvs_close(handle);}
-    if(nvs_open_from_partition("wb_meta","assessment",NVS_READONLY,&handle)==ESP_OK){
-        for(unsigned i=0;i<history_count;++i){char key[16];snprintf(key,sizeof(key),"q%u",i);size_t bytes=sizeof(history_assessments[i]);
-            if(nvs_get_blob(handle,key,&history_assessments[i],&bytes)!=ESP_OK||bytes!=sizeof(history_assessments[i])||
-                !product_assessment_valid(&history_assessments[i],&history[i]))memset(&history_assessments[i],0,sizeof(history_assessments[i]));}
-        nvs_close(handle);}
+    restore_archive();
+    publish();
     commands=xQueueCreate(4,sizeof(product_request_t));if(!commands)return ESP_ERR_NO_MEM;
     if(xTaskCreatePinnedToCore(worker,"product_session",32768,NULL,2,NULL,1)!=pdPASS)return ESP_ERR_NO_MEM;
     return ESP_OK;
