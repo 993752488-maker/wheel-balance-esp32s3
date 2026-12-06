@@ -1,0 +1,130 @@
+{
+  "model": "TCRT5000 floor stand V2",
+  "units": "mm",
+  "source_sha256": "12d8b7e3fa4bb2f7b5eb5522e7d112febd57eb2152e69c6239fa132133c75f74",
+  "parts": {
+    "base": {
+      "file": "01_ballast_base.stl",
+      "triangles": 1924,
+      "vertices": 952,
+      "boundary_edges": 0,
+      "nonmanifold_edges": 0,
+      "orientation_conflicts": 0,
+      "connected_components": 1,
+      "signed_volume_mm3": 149612.5611,
+      "bounds_min_mm": [
+        -103.0,
+        -55.0,
+        0.0
+      ],
+      "bounds_max_mm": [
+        32.0,
+        55.0,
+        24.0
+      ],
+      "dimensions_mm": [
+        135.0,
+        110.0,
+        24.0
+      ],
+      "sha256": "b44e095418f2220ac1120f7067664103a2d716f8361eaa4edfb71dc610c59d5a"
+    },
+    "mast": {
+      "file": "02_slotted_mast.stl",
+      "triangles": 1004,
+      "vertices": 496,
+      "boundary_edges": 0,
+      "nonmanifold_edges": 0,
+      "orientation_conflicts": 0,
+      "connected_components": 1,
+      "signed_volume_mm3": 81875.0993,
+      "bounds_min_mm": [
+        0.0,
+        -23.0,
+        0.0
+      ],
+      "bounds_max_mm": [
+        210.0,
+        23.0,
+        10.0
+      ],
+      "dimensions_mm": [
+        210.0,
+        46.0,
+        10.0
+      ],
+      "sha256": "c1de01c640aee3d5cd1742d5c43d2396155170e0966f5f6272a68b6a355f1bb2"
+    },
+    "carriage": {
+      "file": "03_height_carriage.stl",
+      "triangles": 1172,
+      "vertices": 580,
+      "boundary_edges": 0,
+      "nonmanifold_edges": 0,
+      "orientation_conflicts": 0,
+      "connected_components": 1,
+      "signed_volume_mm3": 26732.2889,
+      "bounds_min_mm": [
+        0.0,
+        -23.0,
+        0.0
+      ],
+      "bounds_max_mm": [
+        50.0,
+        23.0,
+        41.5
+      ],
+      "dimensions_mm": [
+        50.0,
+        46.0,
+        41.5
+      ],
+      "sha256": "e126078797b17b27a2c37bea903383b7405b873455f0bb57a60667f2a3a1c93d"
+    },
+    "shoe": {
+      "file": "04_sensor_slide.stl",
+      "triangles": 1052,
+      "vertices": 520,
+      "boundary_edges": 0,
+      "nonmanifold_edges": 0,
+      "orientation_conflicts": 0,
+      "connected_components": 1,
+      "signed_volume_mm3": 10103.4106,
+      "bounds_min_mm": [
+        -7.0,
+        -17.0,
+        0.0
+      ],
+      "bounds_max_mm": [
+        14.0,
+        17.0,
+        33.5
+      ],
+      "dimensions_mm": [
+        21.0,
+        34.0,
+        33.5
+      ],
+      "sha256": "3faf0df770dd737833b815f10481c09e87c645cfc4f55cf889b194fbecf586ec"
+    }
+  },
+  "assembly_checks": {
+    "check_stand": {
+      "description": "stand interfaces at the ends of the height and depth travel",
+      "result": "empty CGAL intersection"
+    },
+    "check_sensor": {
+      "description": "actual V1 enclosure and arm with cover fastener envelopes",
+      "result": "empty CGAL intersection"
+    },
+    "check_fasteners": {
+      "description": "bolt shank passages and clearance for socket washers",
+      "result": "empty CGAL intersection"
+    },
+    "check_optical_keepout": {
+      "description": "all plastic remains behind the nominal sensing face",
+      "result": "empty CGAL intersection"
+    }
+  },
+  "physical_validation": "Pending: print fit, hold force and clearance on the intended vehicle."
+}

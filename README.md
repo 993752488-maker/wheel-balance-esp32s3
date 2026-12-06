@@ -90,9 +90,15 @@ python tests/product_session/test_window_end_to_end.py
 
 这些测试覆盖复数影响系数、候选一致性、复测状态和合成 FIFO 数据到配重结果的端到端流程。
 
-## 外壳
+## 外壳与固定座
 
-hardware 目录含 TCRT5000 和 MPU6050 的 OpenSCAD 外壳模型。打印前按实际模块尺寸检查装配。
+**TCRT5000 落地固定座 V2** 可摆在轮胎侧面，沿用 V1 探头外壳和滑臂。底座占地 135 × 110 mm，探头中心高度可调 52–204 mm，前后滑槽行程 24 mm。四件 STL 已通过网格和装配干涉检查，实物配合待试装。
+
+[下载 V2 打印包](hardware/tcrt5000_enclosure/v2_floor_stand/TCRT5000_Floor_Stand_V2_3DPrint.zip?raw=true) · [打印与安装说明](hardware/tcrt5000_enclosure/v2_floor_stand/打印与安装说明.md)
+
+<img width="700" alt="TCRT5000 落地固定座 V2 装配和调节尺寸" src="hardware/tcrt5000_enclosure/v2_floor_stand/TCRT5000_V2_floor_stand.png" />
+
+[绑车架的 TCRT5000 外壳 V1](hardware/tcrt5000_enclosure/v1/tcrt5000_enclosure.scad) · [MPU6050 外壳](hardware/mpu6050_enclosure/v1/mpu6050_enclosure.scad)
 
 ## 版本与交流
 
